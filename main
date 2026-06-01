@@ -1,0 +1,185 @@
+"""
+Simulación de Cajeros Bancarios - Banco de Colombia
+Modelado de eventos discretos mediante sistemas M/M/1 utilizando SimPy.
+"""
+
+import random
+import simpy
+import numpy as np
+import pandas as pd
+
+# ==============================================================================
+# CONFIGURACIÓN Y PARÁMETROS DEL PROBLEMA
+# ==============================================================================
+TIEMPO_SIMULACION = 480  # 8 horas en minutos
+REPLICAS = 10
+
+RETIROS = {
+    "Rapido": {"prob": 0.23, "llegada": 1, "servicio": 1},
+    "Normal": {"prob": 0.40, "llegada": 2, "servicio": 2},
+    "Lento": {"prob": 0.17, "llegada": 3, "servicio": 3},
+    "Muy Lento": {"prob": 0.20, "llegada": 3, "servicio": 4},
+}
+
+PAGOS = {
+    "Rapido": {"prob": 0.10, "llegada": 1, "servicio": 3},
+    "Normal": {"prob": 0.20, "llegada": 2, "servicio": 3},
+    "Lento": {"prob": 0.30, "llegada": 3, "servicio": 5},
+    "Muy Lento": {"prob": 0.40, "llegada": 4, "servicio": 7},
+}
+
+
+# ==============================================================================
+# DEFINICIÓN DEL MODELO DE SIMULACIÓN
+# ==============================================================================
+def proceso_cliente(env, cajeros, tipo_accion, tipo_usuario, tiempos, stats):
+    """Atiende a un cliente individual registrando tiempos y categorías."""
+    llegada = env.now
+
+    with cajeros.request() as req:
+        yield req
+        espera = env.now - llegada
+        stats["esperas"].append(espera)
+
+        # El tiempo de servicio sigue una distribución exponencial
+        tiempo_servicio = random.expovariate(1.0 / tiempos["servicio"])
+        yield env.timeout(tiempo_servicio)
+
+        stats["tiempos_atencion"].append(tiempo_servicio)
+        stats["conteo"][f"{tipo_accion}-{tipo_usuario}"] += 1
+
+
+def generador_clientes(env, cajeros, tipo_accion, distribucion, stats):
+    """Genera clientes de forma continua basándose en tasas de llegada exponenciales."""
+    tasa_llegada_media = sum(
+        d["prob"] * d["llegada"] for d in distribucion.values()
+    )
+    tipos = list(distribucion.keys())
+    probabilidades = [d["prob"] for d in distribucion.values()]
+
+    while True:
+        tiempo_entre_llegadas = random.expovariate(1.0 / tasa_llegada_media)
+        yield env.timeout(tiempo_entre_llegadas)
+
+        tipo_usuario = random.choices(tipos, weights=probabilidades, k=1)[0]
+        tiempos = distribucion[tipo_usuario]
+
+        env.process(
+            proceso_cliente(
+                env, cajeros, tipo_accion, tipo_usuario, tiempos, stats
+            )
+        )
+
+
+def simular_escenario(num_cajeros_retiro, num_cajeros_pago, replicas=REPLICAS):
+    """Ejecuta las réplicas para una configuración específica de cajeros."""
+    resultados = []
+
+    for i in range(replicas):
+        env = simpy.Environment()
+        cajeros_retiro = simpy.Resource(env, capacity=num_cajeros_retiro)
+        cajeros_pago = simpy.Resource(env, capacity=num_cajeros_pago)
+
+        stats = {
+            "esperas": [],
+            "tiempos_atencion": [],
+            "conteo": {
+                "Retiro-Rapido": 0,
+                "Retiro-Normal": 0,
+                "Retiro-Lento": 0,
+                "Retiro-Muy Lento": 0,
+                "Pago-Rapido": 0,
+                "Pago-Normal": 0,
+                "Pago-Lento": 0,
+                "Pago-Muy Lento": 0,
+            },
+        }
+
+        env.process(
+            generador_clientes(env, cajeros_retiro, "Retiro", RETIROS, stats)
+        )
+        env.process(generador_clientes(env, cajeros_pago, "Pago", PAGOS, stats))
+
+        env.run(until=TIEMPO_SIMULACION)
+
+        promedio_espera = np.mean(stats["esperas"]) if stats["esperas"] else 0
+        promedio_atencion = (
+            np.mean(stats["tiempos_atencion"])
+            if stats["tiempos_atencion"]
+            else 0
+        )
+
+        fila = {
+            "Replica": i + 1,
+            "Promedio Espera": promedio_espera,
+            "Promedio Atencion": promedio_atencion,
+        }
+        fila.update(stats["conteo"])
+        resultados.append(fila)
+
+    return pd.DataFrame(resultados)
+
+
+# ==============================================================================
+# EJECUCIÓN PRINCIPAL Y REPORTES
+# ==============================================================================
+if __name__ == "__main__":
+    # Configuración de visualización de Pandas para la consola
+    pd.set_option("display.max_columns", None)
+    pd.set_option("display.width", 1000)
+
+    print("Ejecutando Simulaciones...")
+
+    # Escenario A: 1 Cajero Retiros, 2 Cajeros Pagos
+    df_A = simular_escenario(num_cajeros_retiro=1, num_cajeros_pago=2)
+
+    # Escenario B: 2 Cajeros Retiros, 1 Cajero Pagos
+    df_B = simular_escenario(num_cajeros_retiro=2, num_cajeros_pago=1)
+
+    print("\n" + "=" * 50)
+    print(" PUNTO 1: IDENTIFICACIÓN DE TIEMPOS DE ATENCIÓN")
+    print("=" * 50)
+    print(f"Tiempo promedio global atención Escenario A: {df_A['Promedio Atencion'].mean():.2f} min")
+    print(f"Tiempo promedio global atención Escenario B: {df_B['Promedio Atencion'].mean():.2f} min")
+
+    print("\n" + "=" * 50)
+    print(" PUNTO 2: PROMEDIO DE USUARIOS POR TIPO (ESCENARIO B)")
+    print("=" * 50)
+    promedios_B = df_B.mean(numeric_only=True)
+    print(promedios_B[[col for col in promedios_B.index if "-" in col]])
+
+    print("\n" + "=" * 50)
+    print(" PUNTO 3: RÉPLICA CON MENOR CANTIDAD DE USUARIOS POR TIPO")
+    print("=" * 50)
+    columnas_usuarios = [
+        "Retiro-Rapido",
+        "Retiro-Normal",
+        "Retiro-Lento",
+        "Retiro-Muy Lento",
+        "Pago-Rapido",
+        "Pago-Normal",
+        "Pago-Lento",
+        "Pago-Muy Lento",
+    ]
+    for col in columnas_usuarios:
+        fila = df_B.loc[df_B[col].idxmin()]
+        print(f"{col:<20} -> Réplica: {int(fila['Replica']):<2} Cantidad: {int(fila[col])}")
+
+    print("\n" + "=" * 50)
+    print(" PUNTO 4 & 5: EVALUACIÓN DE CAPACIDAD Y DECISIÓN FINAL")
+    print("=" * 50)
+    espera_A = df_A["Promedio Espera"].mean()
+    espera_B = df_B["Promedio Espera"].mean()
+
+    print(f"Tiempo promedio de espera en Escenario A: {espera_A:.2f} minutos")
+    print(f"Tiempo promedio de espera en Escenario B: {espera_B:.2f} minutos")
+
+    print("\n> Dictamen de Necesidad de Nuevo Cajero (Umbral: 5 min):")
+    print(f"  Escenario A: {'REQUIERE' if espera_A > 5 else 'NO REQUIERE'} nuevo cajero")
+    print(f"  Escenario B: {'REQUIERE' if espera_B > 5 else 'NO REQUIERE'} nuevo cajero")
+
+    print("\n> Configuración Recomendada:")
+    if espera_A < espera_B:
+        print("  MEJOR CONFIGURACIÓN: Escenario A (1 Retiro, 2 Pagos)")
+    else:
+        print("  MEJOR CONFIGURACIÓN: Escenario B (2 Retiros, 1 Pago)")
